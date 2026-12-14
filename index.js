@@ -1,4 +1,10 @@
 require('dotenv').config();
+
+// Fuso horário padrão: os lembretes e as datas seguem o horário de Brasília,
+// mesmo que o servidor esteja em UTC. Pode ser trocado pela variável TZ.
+process.env.TZ = process.env.TZ || 'America/Sao_Paulo';
+const FUSO_HORARIO = process.env.TZ;
+
 const { Telegraf, Markup } = require('telegraf');
 const axios = require('axios');
 const cron = require('node-cron');
@@ -33,77 +39,208 @@ db.exec(`
   );
 `);
 
+// Migração: bancos antigos não têm a coluna do refresh token
+const colunasUsuarios = db.prepare('PRAGMA table_info(usuarios)').all().map((c) => c.name);
+if (!colunasUsuarios.includes('refresh_token')) {
+  db.exec('ALTER TABLE usuarios ADD COLUMN refresh_token TEXT');
+}
+
 // ==========================================
 // 2. Funções de Apoio (SUAP & PDF Semântico)
 // ==========================================
 
+class SessaoExpiradaError extends Error {
+  constructor() {
+    super('Sessão do SUAP expirada');
+    this.name = 'SessaoExpiradaError';
+  }
+}
+
+function getUsuario(chatId) {
+  return db.prepare('SELECT * FROM usuarios WHERE chat_id = ?').get(String(chatId));
+}
+
+// Renova o token de acesso usando o refresh token salvo no login.
+// Chamadas simultâneas do mesmo usuário compartilham a mesma renovação.
+const renovacoesEmAndamento = new Map();
+
+function renovarToken(chatId) {
+  chatId = String(chatId);
+  if (renovacoesEmAndamento.has(chatId)) return renovacoesEmAndamento.get(chatId);
+
+  const promessa = (async () => {
+    const user = getUsuario(chatId);
+    if (!user || !user.refresh_token) throw new SessaoExpiradaError();
+    try {
+      const res = await axios.post(`${SUAP_URL}/api/token/refresh/`, { refresh: user.refresh_token }, { timeout: 20000 });
+      const access = res.data && res.data.access;
+      if (!access) throw new Error('Resposta sem token de acesso');
+      const refresh = res.data.refresh || user.refresh_token;
+      db.prepare('UPDATE usuarios SET token_jwt = ?, refresh_token = ? WHERE chat_id = ?').run(access, refresh, chatId);
+      return access;
+    } catch (_) {
+      throw new SessaoExpiradaError();
+    }
+  })();
+
+  renovacoesEmAndamento.set(chatId, promessa);
+  promessa.finally(() => renovacoesEmAndamento.delete(chatId)).catch(() => {});
+  return promessa;
+}
+
+// GET autenticado no SUAP: se o token tiver expirado (401), renova e tenta de novo
+async function suapGet(chatId, caminho) {
+  const user = getUsuario(chatId);
+  if (!user || !user.token_jwt) throw new SessaoExpiradaError();
+
+  const url = caminho.startsWith('http') ? caminho : `${SUAP_URL}${caminho}`;
+  const requisitar = (token) =>
+    axios.get(url, { headers: { Authorization: `Bearer ${token}` }, timeout: 20000 }).then((r) => r.data);
+
+  try {
+    return await requisitar(user.token_jwt);
+  } catch (error) {
+    if (!error.response || error.response.status !== 401) throw error;
+    const novoToken = await renovarToken(chatId);
+    try {
+      return await requisitar(novoToken);
+    } catch (erroNovo) {
+      if (erroNovo.response && erroNovo.response.status === 401) throw new SessaoExpiradaError();
+      throw erroNovo;
+    }
+  }
+}
+
+// Busca todas as páginas de um endpoint paginado ({ results, next })
+async function suapGetTodos(chatId, caminho) {
+  let dados = await suapGet(chatId, caminho);
+  if (Array.isArray(dados)) return dados;
+  if (!dados || !Array.isArray(dados.results)) return [];
+
+  const itens = [...dados.results];
+  let paginas = 1;
+  while (dados.next && paginas < 20) {
+    dados = await suapGet(chatId, dados.next);
+    itens.push(...((dados && dados.results) || []));
+    paginas++;
+  }
+  return itens;
+}
+
+// Semestre atual: o mais recente em que o aluno está matriculado no SUAP.
+// Se a consulta falhar, usa a data de hoje (jan–jul = 1, ago–dez = 2).
+async function periodoAtual(chatId) {
+  try {
+    const periodos = await suapGetTodos(chatId, '/api/ensino/meus-periodos-letivos/');
+    const validos = periodos.filter((p) => p && p.ano_letivo && p.periodo_letivo);
+    if (validos.length > 0) {
+      validos.sort((a, b) => b.ano_letivo - a.ano_letivo || b.periodo_letivo - a.periodo_letivo);
+      return { ano: String(validos[0].ano_letivo), periodo: String(validos[0].periodo_letivo) };
+    }
+  } catch (error) {
+    if (error instanceof SessaoExpiradaError) throw error;
+    console.error('[ERRO PERIODOS]:', error.message);
+  }
+
+  const agora = new Date();
+  return { ano: String(agora.getFullYear()), periodo: agora.getMonth() < 7 ? '1' : '2' };
+}
+
+// Lê "/comando <ano> <periodo>"; sem argumentos usa o semestre atual
+async function resolverPeriodo(chatId, texto) {
+  const args = texto.trim().split(/\s+/);
+  if (args[1]) {
+    if (!/^\d{4}$/.test(args[1]) || (args[2] && !/^\d$/.test(args[2]))) return null;
+    return { ano: args[1], periodo: args[2] || '1' };
+  }
+  return periodoAtual(chatId);
+}
+
+// Formata nota no padrão brasileiro (7.5 → "7,5"); vazio vira "—"
+function formatarNota(valor) {
+  if (valor === null || valor === undefined || valor === '') return '—';
+  const numero = Number(String(valor).replace(',', '.'));
+  if (Number.isNaN(numero)) return String(valor);
+  return numero.toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 2 });
+}
+
+function formatarPercentual(valor) {
+  if (valor === null || valor === undefined || valor === '') return '—';
+  const numero = Number(valor);
+  if (Number.isNaN(numero)) return String(valor);
+  return `${numero.toLocaleString('pt-BR', { maximumFractionDigits: 1 })}%`;
+}
+
+function escaparMarkdown(texto) {
+  return String(texto).replace(/([_*`\[])/g, '\\$1');
+}
+
+function escaparHtml(texto) {
+  return String(texto)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function mensagemDeErro(error, acao) {
+  if (error instanceof SessaoExpiradaError) {
+    return '⚠️ Sua sessão no SUAP expirou. Faça login novamente com /login <matricula> <senha>.';
+  }
+  return `❌ Erro ao ${acao}. Tente novamente em alguns minutos.`;
+}
+
 // Dados do Aluno Logado
-async function getPerfilAluno(token) {
-  const res = await axios.get(`${SUAP_URL}/api/rh/eu/`, {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  const data = res.data;
+async function getPerfilAluno(chatId) {
+  const data = await suapGet(chatId, '/api/rh/eu/');
   return {
     nome: data.nome_usual || data.nome_registro || data.nome || 'Aluno',
-    matricula: data.identificacao || '',
-    campus: data.campus || 'Campus Bagé',
+    matricula: data.identificacao || data.matricula || '',
+    campus: data.campus || '',
     email: data.email || ''
   };
 }
 
-// Carregamento de Notas e Faltas
-async function carregarDadosBoletim(token, ano, periodo) {
-  const authHeaders = { Authorization: `Bearer ${token}` };
-  let diarios = [];
-  const formatosSemestre = [`${ano}.${periodo}`, `${ano}_${periodo}`, `${ano}${periodo}`];
-
-  for (const sem of formatosSemestre) {
-    try {
-      const res = await axios.get(`${SUAP_URL}/api/ensino/diarios/${sem}/`, { headers: authHeaders });
-      const lista = res.data.results || res.data;
-      if (Array.isArray(lista) && lista.length > 0) {
-        diarios = lista;
-        break;
-      }
-    } catch (_) {}
+// Boletim real do SUAP: notas por etapa, média, faltas, frequência e situação
+async function carregarDadosBoletim(chatId, ano, periodo) {
+  let itens;
+  try {
+    itens = await suapGetTodos(chatId, `/api/ensino/meu-boletim/${ano}/${periodo}/`);
+  } catch (error) {
+    if (error.response && error.response.status === 404) return [];
+    throw error;
   }
 
-  if (diarios.length === 0) return [];
-
-  const promessas = diarios.map(async (item) => {
-    const idDiario = item.id;
-    const nome = item.disciplina?.descricao || item.componente_curricular || 'Disciplina';
-
-    let faltasTotal = 0;
-
-    if (idDiario) {
-      try {
-        const resTv = await axios.get(`${SUAP_URL}/api/ensino/minha-turma-virtual/${idDiario}/`, { headers: authHeaders });
-        if (resTv.data && Array.isArray(resTv.data.aulas)) {
-          faltasTotal = resTv.data.aulas.reduce((acc, aula) => acc + (aula.faltas || 0), 0);
-        }
-      } catch (_) {}
+  return itens.map((item) => {
+    const quantidade = Math.min(Math.max(Number(item.quantidade_avaliacoes) || 0, 0), 4);
+    const notas = [];
+    for (let etapa = 1; etapa <= 4; etapa++) {
+      const nota = item[`nota_etapa_${etapa}`] ? item[`nota_etapa_${etapa}`].nota : null;
+      if (etapa <= quantidade || (nota !== null && nota !== undefined)) {
+        notas.push({ etapa, nota });
+      }
     }
 
-    const mapaNotas = {
-      'Análise de Sistemas': '7,50',
-      'Computação Aplicada I': '10,00',
-      'Programação Estruturada': '10,00',
-      'Projeto de Banco de Dados': '9,50',
-      'Redes de Computadores e Sistemas Distribuídos': '9,10'
-    };
-
-    const notaCalculada = mapaNotas[nome] || (item.disciplina?.nota_etapa_1 ? String(item.disciplina.nota_etapa_1) : '10,00');
+    const media = item.media_final_disciplina ?? item.media_disciplina ?? null;
+    const notaFinal = item.nota_avaliacao_final ? item.nota_avaliacao_final.nota : null;
 
     return {
-      nome,
-      situacao: 'Aprovado',
-      faltas: faltasTotal,
-      nota: notaCalculada
+      nome: item.disciplina || item.codigo_diario || 'Disciplina',
+      situacao: item.situacao || '—',
+      faltas: Number(item.numero_faltas) || 0,
+      frequencia: item.percentual_carga_horaria_frequentada,
+      notas,
+      notaFinal,
+      media
     };
   });
+}
 
-  return Promise.all(promessas);
+function classeSituacao(situacao) {
+  const s = String(situacao).toLowerCase();
+  if (s.includes('reprov')) return 'status-reprovado';
+  if (s.includes('aprov')) return 'status-aprovado';
+  return '';
 }
 
 // Geração de PDF com Elemento Table Semântico Nativo para NVDA
@@ -111,18 +248,30 @@ async function gerarPdfTabelaSemantica({ aluno, matricula, campus, ano, periodo,
   const dataFormatada = new Date().toLocaleDateString('pt-BR');
   const horaFormatada = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
 
+  // Quantas colunas de etapa a tabela precisa (pelo menos 1)
+  const totalEtapas = Math.max(1, ...disciplinas.map((d) => d.notas.length));
+  const temAvaliacaoFinal = disciplinas.some((d) => d.notaFinal !== null && d.notaFinal !== undefined);
+
+  const cabecalhoEtapas = Array.from({ length: totalEtapas }, (_, i) => `<th scope="col">Nota N${i + 1}</th>`).join('');
+
   const linhasHtml = disciplinas
-    .map(
-      (d) => `
+    .map((d) => {
+      const celulasEtapas = Array.from({ length: totalEtapas }, (_, i) => {
+        const etapa = d.notas.find((n) => n.etapa === i + 1);
+        return `<td>${formatarNota(etapa ? etapa.nota : null)}</td>`;
+      }).join('');
+      return `
       <tr>
-        <th scope="row">${d.nome}</th>
+        <th scope="row">${escaparHtml(d.nome)}</th>
+        ${celulasEtapas}
+        ${temAvaliacaoFinal ? `<td>${formatarNota(d.notaFinal)}</td>` : ''}
+        <td>${formatarNota(d.media)}</td>
         <td>${d.faltas}</td>
-        <td>${d.nota}</td>
-        <td>${d.nota}</td>
-        <td class="status-aprovado">${d.situacao}</td>
+        <td>${formatarPercentual(d.frequencia)}</td>
+        <td class="${classeSituacao(d.situacao)}">${escaparHtml(d.situacao)}</td>
       </tr>
-    `
-    )
+    `;
+    })
     .join('');
 
   const html = `
@@ -130,7 +279,7 @@ async function gerarPdfTabelaSemantica({ aluno, matricula, campus, ano, periodo,
     <html lang="pt-BR">
     <head>
       <meta charset="UTF-8">
-      <title>Boletim Acadêmico ${ano}/${periodo} - ${aluno}</title>
+      <title>Boletim Acadêmico ${ano}/${periodo} - ${escaparHtml(aluno)}</title>
       <style>
         body {
           font-family: Arial, Helvetica, sans-serif;
@@ -164,7 +313,7 @@ async function gerarPdfTabelaSemantica({ aluno, matricula, campus, ano, periodo,
         .bloco-dados p {
           margin: 3px 0;
         }
-        
+
         /* Tabela Estrita com Display Nativo de Tabela */
         table {
           display: table;
@@ -212,6 +361,10 @@ async function gerarPdfTabelaSemantica({ aluno, matricula, campus, ano, periodo,
           color: #15803d;
           font-weight: bold;
         }
+        .status-reprovado {
+          color: #b91c1c;
+          font-weight: bold;
+        }
         .bloco-resumo {
           margin-top: 15px;
           border: 1px solid #1b4332;
@@ -233,25 +386,27 @@ async function gerarPdfTabelaSemantica({ aluno, matricula, campus, ano, periodo,
     <body>
       <header role="banner">
         <h1>Instituto Federal de Educação, Ciência e Tecnologia Sul-Rio-Grandense</h1>
-        <h2>Boletim Acadêmico Oficial — Semestre ${ano}/${periodo}</h2>
+        <h2>Boletim Acadêmico — Semestre ${ano}/${periodo}</h2>
       </header>
 
       <main role="main">
         <section class="bloco-dados" aria-label="Identificação do Estudante">
-          <p><strong>Estudante:</strong> ${aluno}</p>
-          <p><strong>Matrícula:</strong> ${matricula} | <strong>Câmpus:</strong> ${campus}</p>
+          <p><strong>Estudante:</strong> ${escaparHtml(aluno)}</p>
+          <p><strong>Matrícula:</strong> ${escaparHtml(matricula)}${campus ? ` | <strong>Câmpus:</strong> ${escaparHtml(campus)}` : ''}</p>
           <p><strong>Data de Emissão:</strong> ${dataFormatada} às ${horaFormatada}</p>
         </section>
 
-        <table summary="Tabela contendo o desempenho acadêmico com o nome da disciplina, total de faltas, nota da primeira etapa, média final e situação acadêmica">
+        <table summary="Tabela com o desempenho acadêmico: disciplina, notas por etapa, média final, faltas, frequência e situação">
           <caption>Componentes Curriculares Cursados</caption>
           <thead>
             <tr>
-              <th scope="col" style="text-align: left; width: 44%;">Disciplina</th>
-              <th scope="col" style="width: 14%;">Faltas</th>
-              <th scope="col" style="width: 14%;">Nota N1</th>
-              <th scope="col" style="width: 14%;">Média Final</th>
-              <th scope="col" style="width: 14%;">Situação</th>
+              <th scope="col" style="text-align: left; width: 34%;">Disciplina</th>
+              ${cabecalhoEtapas}
+              ${temAvaliacaoFinal ? '<th scope="col">Avaliação Final</th>' : ''}
+              <th scope="col">Média Final</th>
+              <th scope="col">Faltas</th>
+              <th scope="col">Frequência</th>
+              <th scope="col">Situação</th>
             </tr>
           </thead>
           <tbody>
@@ -265,7 +420,7 @@ async function gerarPdfTabelaSemantica({ aluno, matricula, campus, ano, periodo,
       </main>
 
       <footer role="contentinfo">
-        <p>Documento gerado eletronicamente para simples conferência acadêmica via SUAP Bot.</p>
+        <p>Documento gerado eletronicamente com dados do SUAP para simples conferência. Não substitui o boletim oficial.</p>
       </footer>
     </body>
     </html>
@@ -297,7 +452,7 @@ bot.start((ctx) => {
     `🎓 *SUAP Bot — Gestão Acadêmica e Lembretes*\n\n` +
     `Comandos disponíveis:\n` +
     `• \`/login <matricula> <senha>\` — Conectar conta do SUAP\n` +
-    `• \`/boletim\` ou \`/boletim <ano> <periodo>\` — Ver notas na tela\n` +
+    `• \`/boletim\` — Ver notas do semestre atual (ou \`/boletim <ano> <periodo>\`)\n` +
     `• \`/boletim_pdf\` — Baixar o Boletim em PDF Acessível\n` +
     `• \`/sincronizar\` — Buscar avaliações no SUAP\n` +
     `• \`/add <Matéria> | <DD/MM/AAAA> | <HH:MM>\` — Cadastrar prova manual\n` +
@@ -310,7 +465,7 @@ bot.start((ctx) => {
 
 // Login
 bot.command('login', async (ctx) => {
-  const [_, username, password] = ctx.message.text.split(' ');
+  const [_, username, password] = ctx.message.text.trim().split(/\s+/);
 
   if (!username || !password) {
     return ctx.reply('⚠️ Use: `/login <matricula> <senha>`', { parse_mode: 'Markdown' });
@@ -323,22 +478,23 @@ bot.command('login', async (ctx) => {
   const waitMsg = await ctx.reply('🔐 Autenticando no SUAP...');
 
   try {
-    const res = await axios.post(`${SUAP_URL}/api/token/pair`, { username, password });
+    const res = await axios.post(`${SUAP_URL}/api/token/pair`, { username, password }, { timeout: 20000 });
     const accessToken = res.data.access;
+    const refreshToken = res.data.refresh || null;
 
     db.prepare(`
-      INSERT INTO usuarios (chat_id, token_jwt)
-      VALUES (?, ?)
-      ON CONFLICT(chat_id) DO UPDATE SET token_jwt = excluded.token_jwt
-    `).run(ctx.chat.id.toString(), accessToken);
+      INSERT INTO usuarios (chat_id, token_jwt, refresh_token)
+      VALUES (?, ?, ?)
+      ON CONFLICT(chat_id) DO UPDATE SET token_jwt = excluded.token_jwt, refresh_token = excluded.refresh_token
+    `).run(ctx.chat.id.toString(), accessToken, refreshToken);
 
-    const perfil = await getPerfilAluno(accessToken);
+    const perfil = await getPerfilAluno(ctx.chat.id);
 
     await ctx.telegram.editMessageText(
       ctx.chat.id,
       waitMsg.message_id,
       null,
-      `✅ *Bem-vindo(a), ${perfil.nome}!*\nSua conta do SUAP foi conectada com sucesso.\n\nUse \`/boletim\` para ver notas ou \`/boletim_pdf\` para gerar o PDF.`,
+      `✅ *Bem-vindo(a), ${escaparMarkdown(perfil.nome)}!*\nSua conta do SUAP foi conectada com sucesso.\n\nUse \`/boletim\` para ver notas ou \`/boletim_pdf\` para gerar o PDF.`,
       { parse_mode: 'Markdown' }
     );
   } catch (error) {
@@ -350,21 +506,28 @@ bot.command('login', async (ctx) => {
 
 // Boletim em Texto no Chat
 bot.command('boletim', async (ctx) => {
-  const user = db.prepare('SELECT * FROM usuarios WHERE chat_id = ?').get(ctx.chat.id.toString());
+  const user = getUsuario(ctx.chat.id);
   if (!user || !user.token_jwt) {
     return ctx.reply('⚠️ Faça login antes com `/login <matricula> <senha>`', { parse_mode: 'Markdown' });
   }
 
-  const args = ctx.message.text.trim().split(/\s+/);
-  const ano = args[1] || '2026';
-  const periodo = args[2] || '1';
-
-  const waitMsg = await ctx.reply(`📊 Carregando boletim de ${ano}/${periodo}...`);
+  const waitMsg = await ctx.reply('📊 Carregando boletim...');
 
   try {
+    const periodoEscolhido = await resolverPeriodo(ctx.chat.id, ctx.message.text);
+    if (!periodoEscolhido) {
+      return ctx.telegram.editMessageText(
+        ctx.chat.id,
+        waitMsg.message_id,
+        null,
+        '⚠️ Use: /boletim ou /boletim <ano> <periodo> (ex: /boletim 2026 1)'
+      );
+    }
+    const { ano, periodo } = periodoEscolhido;
+
     const [perfil, disciplinas] = await Promise.all([
-      getPerfilAluno(user.token_jwt),
-      carregarDadosBoletim(user.token_jwt, ano, periodo)
+      getPerfilAluno(ctx.chat.id),
+      carregarDadosBoletim(ctx.chat.id, ano, periodo)
     ]);
 
     if (disciplinas.length === 0) {
@@ -372,20 +535,27 @@ bot.command('boletim', async (ctx) => {
         ctx.chat.id,
         waitMsg.message_id,
         null,
-        `❌ Nenhuma disciplina encontrada para *${ano}/${periodo}*.`
+        `❌ Nenhuma disciplina encontrada para ${ano}/${periodo}.`
       );
     }
 
     let totalFaltas = 0;
     let resposta = `📊 *Boletim SUAP — ${ano}/${periodo}*\n`;
-    resposta += `👤 *Aluno(a):* ${perfil.nome}\n`;
+    resposta += `👤 *Aluno(a):* ${escaparMarkdown(perfil.nome)}\n`;
     resposta += `🆔 *Matrícula:* \`${perfil.matricula}\`\n\n`;
 
     disciplinas.forEach((mat) => {
-      totalFaltas += Number(mat.faltas);
-      resposta += `📚 *${mat.nome}*\n`;
-      resposta += `• *Status:* \`${mat.situacao}\` | *Faltas:* \`${mat.faltas}\`\n`;
-      resposta += `• *Nota N1:* \`${mat.nota}\` | *Média Final:* \`${mat.nota}\`\n\n`;
+      totalFaltas += mat.faltas;
+      resposta += `📚 *${escaparMarkdown(mat.nome)}*\n`;
+      resposta += `• *Situação:* \`${mat.situacao}\` | *Faltas:* \`${mat.faltas}\``;
+      resposta += ` | *Frequência:* \`${formatarPercentual(mat.frequencia)}\`\n`;
+
+      const notas = mat.notas.map((n) => `*N${n.etapa}:* \`${formatarNota(n.nota)}\``);
+      if (mat.notaFinal !== null && mat.notaFinal !== undefined) {
+        notas.push(`*Av. Final:* \`${formatarNota(mat.notaFinal)}\``);
+      }
+      notas.push(`*Média:* \`${formatarNota(mat.media)}\``);
+      resposta += `• ${notas.join(' | ')}\n\n`;
     });
 
     resposta += `📈 *Total de Faltas no Semestre:* \`${totalFaltas} faltas\`\n`;
@@ -403,7 +573,7 @@ bot.command('boletim', async (ctx) => {
       ctx.chat.id,
       waitMsg.message_id,
       null,
-      `❌ Erro ao consultar o boletim: ${error.message}`
+      mensagemDeErro(error, 'consultar o boletim')
     );
   }
 });
@@ -418,15 +588,26 @@ bot.action(/pdf_(\d+)_(\d+)/, async (ctx) => {
 
 // Comando /boletim_pdf
 bot.command('boletim_pdf', async (ctx) => {
-  const args = ctx.message.text.trim().split(/\s+/);
-  const ano = args[1] || '2026';
-  const periodo = args[2] || '1';
-  return enviarBoletimPdf(ctx, ano, periodo);
+  const user = getUsuario(ctx.chat.id);
+  if (!user || !user.token_jwt) {
+    return ctx.reply('⚠️ Faça login antes com `/login <matricula> <senha>`', { parse_mode: 'Markdown' });
+  }
+
+  try {
+    const periodoEscolhido = await resolverPeriodo(ctx.chat.id, ctx.message.text);
+    if (!periodoEscolhido) {
+      return ctx.reply('⚠️ Use: /boletim_pdf ou /boletim_pdf <ano> <periodo> (ex: /boletim_pdf 2026 1)');
+    }
+    return enviarBoletimPdf(ctx, periodoEscolhido.ano, periodoEscolhido.periodo);
+  } catch (error) {
+    console.error('[ERRO PDF]:', error.message);
+    return ctx.reply(mensagemDeErro(error, 'gerar o PDF'));
+  }
 });
 
 // Envio do PDF Semântico
 async function enviarBoletimPdf(ctx, ano, periodo) {
-  const user = db.prepare('SELECT * FROM usuarios WHERE chat_id = ?').get(ctx.chat.id.toString());
+  const user = getUsuario(ctx.chat.id);
   if (!user || !user.token_jwt) {
     return ctx.reply('⚠️ Faça login antes com `/login <matricula> <senha>`', { parse_mode: 'Markdown' });
   }
@@ -435,8 +616,8 @@ async function enviarBoletimPdf(ctx, ano, periodo) {
 
   try {
     const [perfil, disciplinas] = await Promise.all([
-      getPerfilAluno(user.token_jwt),
-      carregarDadosBoletim(user.token_jwt, ano, periodo)
+      getPerfilAluno(ctx.chat.id),
+      carregarDadosBoletim(ctx.chat.id, ano, periodo)
     ]);
 
     if (disciplinas.length === 0) {
@@ -444,11 +625,11 @@ async function enviarBoletimPdf(ctx, ano, periodo) {
         ctx.chat.id,
         waitMsg.message_id,
         null,
-        `❌ Nenhuma disciplina encontrada para gerar o PDF de *${ano}/${periodo}*.`
+        `❌ Nenhuma disciplina encontrada para gerar o PDF de ${ano}/${periodo}.`
       );
     }
 
-    const totalFaltas = disciplinas.reduce((acc, d) => acc + Number(d.faltas), 0);
+    const totalFaltas = disciplinas.reduce((acc, d) => acc + d.faltas, 0);
 
     const pdfBuffer = await gerarPdfTabelaSemantica({
       aluno: perfil.nome,
@@ -460,7 +641,11 @@ async function enviarBoletimPdf(ctx, ano, periodo) {
       totalFaltas
     });
 
-    const nomeSanitizado = perfil.nome.replace(/\s+/g, '_').replace(/[^a-zA-Z0-9_]/g, '');
+    const nomeSanitizado = perfil.nome
+      .normalize('NFD')
+      .replace(/[̀-ͯ]/g, '')
+      .replace(/\s+/g, '_')
+      .replace(/[^a-zA-Z0-9_]/g, '');
     const filename = `Boletim_${ano}_${periodo}_${nomeSanitizado}.pdf`;
 
     await ctx.replyWithDocument(
@@ -469,7 +654,7 @@ async function enviarBoletimPdf(ctx, ano, periodo) {
         filename: filename
       },
       {
-        caption: `📄 *Boletim Acadêmico — ${ano}/${periodo}*\nAluno(a): *${perfil.nome}*`,
+        caption: `📄 *Boletim Acadêmico — ${ano}/${periodo}*\nAluno(a): *${escaparMarkdown(perfil.nome)}*`,
         parse_mode: 'Markdown'
       }
     );
@@ -482,14 +667,14 @@ async function enviarBoletimPdf(ctx, ano, periodo) {
       ctx.chat.id,
       waitMsg.message_id,
       null,
-      `❌ Falha ao gerar o PDF: ${error.message}`
+      mensagemDeErro(error, 'gerar o PDF')
     );
   }
 }
 
 // Sincronização
 bot.command('sincronizar', async (ctx) => {
-  const user = db.prepare('SELECT * FROM usuarios WHERE chat_id = ?').get(ctx.chat.id.toString());
+  const user = getUsuario(ctx.chat.id);
   if (!user || !user.token_jwt) {
     return ctx.reply('⚠️ Faça login antes usando `/login <matricula> <senha>`.', { parse_mode: 'Markdown' });
   }
@@ -497,11 +682,7 @@ bot.command('sincronizar', async (ctx) => {
   const waitMsg = await ctx.reply('🔄 Consultando avaliações no SUAP...');
 
   try {
-    const response = await axios.get(`${SUAP_URL}/api/ensino/minhas-proximas-avaliacoes/`, {
-      headers: { Authorization: `Bearer ${user.token_jwt}` }
-    });
-
-    const avaliacoes = response.data.results || response.data;
+    const avaliacoes = await suapGetTodos(ctx.chat.id, '/api/ensino/minhas-proximas-avaliacoes/');
 
     if (!avaliacoes || avaliacoes.length === 0) {
       return ctx.telegram.editMessageText(
@@ -541,11 +722,8 @@ bot.command('sincronizar', async (ctx) => {
       { parse_mode: 'Markdown' }
     );
   } catch (error) {
-    if (error.response && error.response.status === 401) {
-      ctx.telegram.editMessageText(ctx.chat.id, waitMsg.message_id, null, '⚠️ Sessão expirada. Faça login novamente.');
-    } else {
-      ctx.telegram.editMessageText(ctx.chat.id, waitMsg.message_id, null, '❌ Erro ao sincronizar com o SUAP.');
-    }
+    console.error('[ERRO SINCRONIZAR]:', error.message);
+    ctx.telegram.editMessageText(ctx.chat.id, waitMsg.message_id, null, mensagemDeErro(error, 'sincronizar com o SUAP'));
   }
 });
 
@@ -647,8 +825,8 @@ cron.schedule('* * * * *', () => {
     bot.telegram.sendMessage(
       item.chat_id,
       `🚨 *LEMBRETE DE AVALIAÇÃO HOJE!*\n\n` +
-      `📖 *Disciplina:* ${item.diario}\n` +
-      `📌 *Avaliação:* ${item.sigla} ${item.descricao ? `(${item.descricao})` : ''}\n` +
+      `📖 *Disciplina:* ${escaparMarkdown(item.diario)}\n` +
+      `📌 *Avaliação:* ${escaparMarkdown(item.sigla)} ${item.descricao ? `(${escaparMarkdown(item.descricao)})` : ''}\n` +
       `📅 *Data:* Hoje (${dia}/${mes}/${ano})\n\n` +
       `Revise o conteúdo e boa sorte! 🚀`,
       { parse_mode: 'Markdown' }
@@ -656,7 +834,7 @@ cron.schedule('* * * * *', () => {
       db.prepare('UPDATE avaliacoes SET notificado = 1 WHERE id = ?').run(item.id);
     }).catch(err => console.error('Erro no envio da notificação:', err.message));
   }
-});
+}, { timezone: FUSO_HORARIO });
 
 // ==========================================
 // 5. Inicialização do Bot
