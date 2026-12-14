@@ -14,9 +14,9 @@
     "axios": "^1.19.0",
     "better-sqlite3": "^13.0.3",
     "dotenv": "^17.4.2",
-    "html-pdf-node": "^1.0.8",
     "node-cron": "^4.6.0",
     "pdfkit": "^0.19.1",
+    "puppeteer": "^10.4.0",
     "telegraf": "^4.16.3"
   }
 }

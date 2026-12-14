@@ -9,7 +9,21 @@ const { Telegraf, Markup } = require('telegraf');
 const axios = require('axios');
 const cron = require('node-cron');
 const Database = require('better-sqlite3');
-const htmlPdf = require('html-pdf-node');
+const puppeteer = require('puppeteer');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+// O Chromium do PDF cria um perfil temporário em os.tmpdir(). Na HyzeCloud o
+// TMPDIR aponta para uma pasta que não existe: cria a pasta ou, se não der,
+// usa ./tmp dentro do projeto.
+try {
+  fs.mkdirSync(os.tmpdir(), { recursive: true });
+  fs.accessSync(os.tmpdir(), fs.constants.W_OK);
+} catch (_) {
+  process.env.TMPDIR = path.join(__dirname, 'tmp');
+  fs.mkdirSync(process.env.TMPDIR, { recursive: true });
+}
 
 const bot = new Telegraf(process.env.BOT_TOKEN);
 const db = new Database('suap_provas.db');
@@ -586,21 +600,34 @@ async function gerarPdfTabelaSemantica({ aluno, matricula, campus, ano, periodo,
     </html>
   `;
 
+  return htmlParaPdf(html);
+}
+
+// Gera o PDF com o Chromium do Puppeteer e sempre fecha o navegador,
+// mesmo se der erro (senão ficam processos do Chromium presos na memória)
+async function htmlParaPdf(html) {
   // Flags para forçar o Chromium a exportar o PDF Tagged acessível para NVDA
-  const options = {
-    format: 'A4',
-    margin: { top: '20px', right: '20px', bottom: '20px', left: '20px' },
-    printBackground: true,
+  const browser = await puppeteer.launch({
     args: [
       '--no-sandbox',
       '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
       '--export-tagged-pdf',
       '--enable-accessibility'
     ]
-  };
-
-  const file = { content: html };
-  return htmlPdf.generatePdf(file, options);
+  });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(html, { waitUntil: 'load' });
+    const pdf = await page.pdf({
+      format: 'A4',
+      margin: { top: '20px', right: '20px', bottom: '20px', left: '20px' },
+      printBackground: true
+    });
+    return Buffer.from(pdf);
+  } finally {
+    await browser.close().catch(() => {});
+  }
 }
 
 // ==========================================
