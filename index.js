@@ -72,7 +72,7 @@ function renovarToken(chatId) {
     const user = getUsuario(chatId);
     if (!user || !user.refresh_token) throw new SessaoExpiradaError();
     try {
-      const res = await axios.post(`${SUAP_URL}/api/token/refresh/`, { refresh: user.refresh_token }, { timeout: 20000 });
+      const res = await axios.post(`${SUAP_URL}/api/token/refresh`, { refresh: user.refresh_token }, { timeout: 20000 });
       const access = res.data && res.data.access;
       if (!access) throw new Error('Resposta sem token de acesso');
       const refresh = res.data.refresh || user.refresh_token;
