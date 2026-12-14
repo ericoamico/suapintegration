@@ -127,33 +127,69 @@ async function suapGetTodos(chatId, caminho) {
   return itens;
 }
 
-// Semestre atual: o mais recente em que o aluno está matriculado no SUAP.
-// Se a consulta falhar, usa a data de hoje (jan–jul = 1, ago–dez = 2).
-async function periodoAtual(chatId) {
+// Semestres candidatos, do mais novo para o mais antigo: o semestre da data
+// de hoje (jan–jul = 1, ago–dez = 2), o anterior e o mais recente que o SUAP
+// lista em meus-periodos-letivos (essa lista às vezes não traz o semestre novo).
+function compararPeriodos(a, b) {
+  return Number(b.ano) - Number(a.ano) || Number(b.periodo) - Number(a.periodo);
+}
+
+async function periodosCandidatos(chatId) {
+  const agora = new Date();
+  const ano = agora.getFullYear();
+  const atual = agora.getMonth() < 7 ? { ano, periodo: 1 } : { ano, periodo: 2 };
+  const anterior = atual.periodo === 2 ? { ano, periodo: 1 } : { ano: ano - 1, periodo: 2 };
+  const candidatos = [atual, anterior];
+
   try {
     const periodos = await suapGetTodos(chatId, '/api/ensino/meus-periodos-letivos/');
-    const validos = periodos.filter((p) => p && p.ano_letivo && p.periodo_letivo);
-    if (validos.length > 0) {
-      validos.sort((a, b) => b.ano_letivo - a.ano_letivo || b.periodo_letivo - a.periodo_letivo);
-      return { ano: String(validos[0].ano_letivo), periodo: String(validos[0].periodo_letivo) };
-    }
+    const validos = periodos
+      .filter((p) => p && p.ano_letivo && p.periodo_letivo)
+      .map((p) => ({ ano: p.ano_letivo, periodo: p.periodo_letivo }))
+      .sort(compararPeriodos);
+    if (validos.length > 0) candidatos.push(validos[0]);
   } catch (error) {
     if (error instanceof SessaoExpiradaError) throw error;
     registrarErro('ERRO PERIODOS', error);
   }
 
-  const agora = new Date();
-  return { ano: String(agora.getFullYear()), periodo: agora.getMonth() < 7 ? '1' : '2' };
+  const vistos = new Set();
+  return candidatos
+    .map((p) => ({ ano: String(p.ano), periodo: String(p.periodo) }))
+    .filter((p) => {
+      const chave = `${p.ano}/${p.periodo}`;
+      if (vistos.has(chave)) return false;
+      vistos.add(chave);
+      return true;
+    })
+    .sort(compararPeriodos);
 }
 
-// Lê "/comando <ano> <periodo>"; sem argumentos usa o semestre atual
-async function resolverPeriodo(chatId, texto) {
+// Lê "/comando <ano> <periodo>" e devolve { ano, periodo, disciplinas }.
+// Sem argumentos, usa o semestre mais novo que tiver disciplinas.
+// Devolve null se os argumentos forem inválidos.
+async function obterBoletim(chatId, texto) {
   const args = texto.trim().split(/\s+/);
   if (args[1]) {
     if (!/^\d{4}$/.test(args[1]) || (args[2] && !/^\d$/.test(args[2]))) return null;
-    return { ano: args[1], periodo: args[2] || '1' };
+    const ano = args[1];
+    const periodo = args[2] || '1';
+    return { ano, periodo, disciplinas: await carregarDadosBoletim(chatId, ano, periodo) };
   }
-  return periodoAtual(chatId);
+
+  const candidatos = await periodosCandidatos(chatId);
+  let ultimoErro = null;
+  for (const { ano, periodo } of candidatos) {
+    try {
+      const disciplinas = await carregarDadosBoletim(chatId, ano, periodo);
+      if (disciplinas.length > 0) return { ano, periodo, disciplinas };
+    } catch (error) {
+      if (error instanceof SessaoExpiradaError) throw error;
+      ultimoErro = error;
+    }
+  }
+  if (ultimoErro) throw ultimoErro;
+  return { ano: candidatos[0].ano, periodo: candidatos[0].periodo, disciplinas: [] };
 }
 
 // Formata nota no padrão brasileiro (7.5 → "7,5"); vazio vira "—"
@@ -237,39 +273,78 @@ async function getPerfilAluno(chatId) {
   };
 }
 
-// Boletim real do SUAP: notas por etapa, média, faltas, frequência e situação
+// Boletim real do SUAP: notas, média, faltas, frequência e situação.
+// Tenta /api/ensino/meu-boletim; se ele falhar (o SUAP do IFSul responde 500)
+// ou vier vazio, usa /api/ensino/diarios/{semestre}, que também traz as notas.
 async function carregarDadosBoletim(chatId, ano, periodo) {
-  let itens;
   try {
-    itens = await suapGetTodos(chatId, `/api/ensino/meu-boletim/${ano}/${periodo}/`);
+    const itens = await suapGetTodos(chatId, `/api/ensino/meu-boletim/${ano}/${periodo}/`);
+    if (itens.length > 0) return itens.map(converterItemBoletim);
   } catch (error) {
-    if (error.response && error.response.status === 404) return [];
-    throw error;
+    if (error instanceof SessaoExpiradaError) throw error;
+    if (!error.response || error.response.status !== 404) registrarErro('ERRO MEU-BOLETIM (usando diários)', error);
   }
+  return carregarDadosDiarios(chatId, ano, periodo);
+}
 
-  return itens.map((item) => {
-    const quantidade = Math.min(Math.max(Number(item.quantidade_avaliacoes) || 0, 0), 4);
-    const notas = [];
-    for (let etapa = 1; etapa <= 4; etapa++) {
-      const nota = item[`nota_etapa_${etapa}`] ? item[`nota_etapa_${etapa}`].nota : null;
-      if (etapa <= quantidade || (nota !== null && nota !== undefined)) {
-        notas.push({ etapa, nota });
-      }
+function converterItemBoletim(item) {
+  const quantidade = Math.min(Math.max(Number(item.quantidade_avaliacoes) || 0, 0), 4);
+  const notas = [];
+  for (let etapa = 1; etapa <= 4; etapa++) {
+    const nota = item[`nota_etapa_${etapa}`] ? item[`nota_etapa_${etapa}`].nota : null;
+    if (etapa <= quantidade || (nota !== null && nota !== undefined)) {
+      notas.push({ rotulo: `N${etapa}`, nota });
     }
+  }
+  const notaFinal = item.nota_avaliacao_final ? item.nota_avaliacao_final.nota : null;
+  if (notaFinal !== null && notaFinal !== undefined) notas.push({ rotulo: 'Av. Final', nota: notaFinal });
 
-    const media = item.media_final_disciplina ?? item.media_disciplina ?? null;
-    const notaFinal = item.nota_avaliacao_final ? item.nota_avaliacao_final.nota : null;
+  return {
+    nome: item.disciplina || item.codigo_diario || 'Disciplina',
+    situacao: item.situacao || '—',
+    faltas: Number(item.numero_faltas) || 0,
+    frequencia: item.percentual_carga_horaria_frequentada,
+    notas,
+    media: item.media_final_disciplina ?? item.media_disciplina ?? null
+  };
+}
 
-    return {
-      nome: item.disciplina || item.codigo_diario || 'Disciplina',
-      situacao: item.situacao || '—',
-      faltas: Number(item.numero_faltas) || 0,
-      frequencia: item.percentual_carga_horaria_frequentada,
-      notas,
-      notaFinal,
-      media
-    };
-  });
+// O formato do "semestre" na URL não é documentado: tenta 2026.1, 2026_1 e 20261
+async function carregarDadosDiarios(chatId, ano, periodo) {
+  let ultimoErro = null;
+  for (const semestre of [`${ano}.${periodo}`, `${ano}_${periodo}`, `${ano}${periodo}`]) {
+    try {
+      const diarios = await suapGetTodos(chatId, `/api/ensino/diarios/${semestre}/`);
+      if (diarios.length > 0) return diarios.map(converterDiario);
+    } catch (error) {
+      if (error instanceof SessaoExpiradaError) throw error;
+      if (!error.response || error.response.status !== 404) ultimoErro = error;
+    }
+  }
+  if (ultimoErro) throw ultimoErro;
+  return [];
+}
+
+function converterDiario(diario) {
+  const d = diario.disciplina || {};
+  const notas = (Array.isArray(d.notas) ? d.notas : []).map((n) => ({ rotulo: n.tipo || 'Nota', nota: n.nota }));
+  const medias = Array.isArray(d.medias) ? d.medias : [];
+  // A última média é a média final; as outras (se houver) entram junto das notas
+  medias.slice(0, -1).forEach((m) => notas.push({ rotulo: m.tipo || 'Média', nota: m.nota }));
+  const mediaFinal = medias.length > 0 ? medias[medias.length - 1].nota : null;
+
+  // Frequência pode vir como fração (0,95) ou percentual (95)
+  let frequencia = d.frequencia;
+  if (typeof frequencia === 'number' && frequencia > 0 && frequencia <= 1) frequencia *= 100;
+
+  return {
+    nome: d.descricao || d.sigla || 'Disciplina',
+    situacao: (d.situacao && (d.situacao.rotulo || d.situacao.status)) || '—',
+    faltas: Number(d.qtd_faltas) || 0,
+    frequencia,
+    notas,
+    media: mediaFinal
+  };
 }
 
 function classeSituacao(situacao) {
@@ -284,23 +359,22 @@ async function gerarPdfTabelaSemantica({ aluno, matricula, campus, ano, periodo,
   const dataFormatada = new Date().toLocaleDateString('pt-BR');
   const horaFormatada = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
 
-  // Quantas colunas de etapa a tabela precisa (pelo menos 1)
-  const totalEtapas = Math.max(1, ...disciplinas.map((d) => d.notas.length));
-  const temAvaliacaoFinal = disciplinas.some((d) => d.notaFinal !== null && d.notaFinal !== undefined);
+  // Uma coluna para cada tipo de nota que aparecer (N1, N2, Av. Final...), na ordem
+  const rotulos = [];
+  disciplinas.forEach((d) => d.notas.forEach((n) => { if (!rotulos.includes(n.rotulo)) rotulos.push(n.rotulo); }));
 
-  const cabecalhoEtapas = Array.from({ length: totalEtapas }, (_, i) => `<th scope="col">Nota N${i + 1}</th>`).join('');
+  const cabecalhoEtapas = rotulos.map((r) => `<th scope="col">${escaparHtml(r)}</th>`).join('');
 
   const linhasHtml = disciplinas
     .map((d) => {
-      const celulasEtapas = Array.from({ length: totalEtapas }, (_, i) => {
-        const etapa = d.notas.find((n) => n.etapa === i + 1);
-        return `<td>${formatarNota(etapa ? etapa.nota : null)}</td>`;
+      const celulasEtapas = rotulos.map((r) => {
+        const nota = d.notas.find((n) => n.rotulo === r);
+        return `<td>${formatarNota(nota ? nota.nota : null)}</td>`;
       }).join('');
       return `
       <tr>
         <th scope="row">${escaparHtml(d.nome)}</th>
         ${celulasEtapas}
-        ${temAvaliacaoFinal ? `<td>${formatarNota(d.notaFinal)}</td>` : ''}
         <td>${formatarNota(d.media)}</td>
         <td>${d.faltas}</td>
         <td>${formatarPercentual(d.frequencia)}</td>
@@ -438,7 +512,6 @@ async function gerarPdfTabelaSemantica({ aluno, matricula, campus, ano, periodo,
             <tr>
               <th scope="col" style="text-align: left; width: 34%;">Disciplina</th>
               ${cabecalhoEtapas}
-              ${temAvaliacaoFinal ? '<th scope="col">Avaliação Final</th>' : ''}
               <th scope="col">Média Final</th>
               <th scope="col">Faltas</th>
               <th scope="col">Frequência</th>
@@ -550,8 +623,11 @@ bot.command('boletim', async (ctx) => {
   const waitMsg = await ctx.reply('📊 Carregando boletim...');
 
   try {
-    const periodoEscolhido = await resolverPeriodo(ctx.chat.id, ctx.message.text);
-    if (!periodoEscolhido) {
+    const [perfil, boletim] = await Promise.all([
+      getPerfilAluno(ctx.chat.id),
+      obterBoletim(ctx.chat.id, ctx.message.text)
+    ]);
+    if (!boletim) {
       return ctx.telegram.editMessageText(
         ctx.chat.id,
         waitMsg.message_id,
@@ -559,12 +635,7 @@ bot.command('boletim', async (ctx) => {
         '⚠️ Use: /boletim ou /boletim <ano> <periodo> (ex: /boletim 2026 1)'
       );
     }
-    const { ano, periodo } = periodoEscolhido;
-
-    const [perfil, disciplinas] = await Promise.all([
-      getPerfilAluno(ctx.chat.id),
-      carregarDadosBoletim(ctx.chat.id, ano, periodo)
-    ]);
+    const { ano, periodo, disciplinas } = boletim;
 
     if (disciplinas.length === 0) {
       return ctx.telegram.editMessageText(
@@ -588,10 +659,7 @@ bot.command('boletim', async (ctx) => {
       bloco += `• <b>Situação:</b> <code>${h(mat.situacao)}</code> | <b>Faltas:</b> <code>${mat.faltas}</code>`;
       bloco += ` | <b>Frequência:</b> <code>${h(formatarPercentual(mat.frequencia))}</code>\n`;
 
-      const notas = mat.notas.map((n) => `<b>N${n.etapa}:</b> <code>${h(formatarNota(n.nota))}</code>`);
-      if (mat.notaFinal !== null && mat.notaFinal !== undefined) {
-        notas.push(`<b>Av. Final:</b> <code>${h(formatarNota(mat.notaFinal))}</code>`);
-      }
+      const notas = mat.notas.map((n) => `<b>${h(n.rotulo)}:</b> <code>${h(formatarNota(n.nota))}</code>`);
       notas.push(`<b>Média:</b> <code>${h(formatarNota(mat.media))}</code>`);
       bloco += `• ${notas.join(' | ')}`;
       resposta += `\n\n${bloco}`;
@@ -630,7 +698,7 @@ bot.action(/pdf_(\d+)_(\d+)/, async (ctx) => {
   await ctx.answerCbQuery('Gerando PDF semântico...');
   const ano = ctx.match[1];
   const periodo = ctx.match[2];
-  return enviarBoletimPdf(ctx, ano, periodo);
+  return enviarBoletimPdf(ctx, `/boletim_pdf ${ano} ${periodo}`);
 });
 
 // Comando /boletim_pdf
@@ -640,32 +708,33 @@ bot.command('boletim_pdf', async (ctx) => {
     return ctx.reply('⚠️ Faça login antes com `/login <matricula> <senha>`', { parse_mode: 'Markdown' });
   }
 
-  try {
-    const periodoEscolhido = await resolverPeriodo(ctx.chat.id, ctx.message.text);
-    if (!periodoEscolhido) {
-      return ctx.reply('⚠️ Use: /boletim_pdf ou /boletim_pdf <ano> <periodo> (ex: /boletim_pdf 2026 1)');
-    }
-    return enviarBoletimPdf(ctx, periodoEscolhido.ano, periodoEscolhido.periodo);
-  } catch (error) {
-    registrarErro('ERRO PDF', error);
-    return ctx.reply(mensagemDeErro(error, 'gerar o PDF'));
-  }
+  return enviarBoletimPdf(ctx, ctx.message.text);
 });
 
 // Envio do PDF Semântico
-async function enviarBoletimPdf(ctx, ano, periodo) {
+// texto: "/boletim_pdf" ou "/boletim_pdf <ano> <periodo>"
+async function enviarBoletimPdf(ctx, texto) {
   const user = getUsuario(ctx.chat.id);
   if (!user || !user.token_jwt) {
     return ctx.reply('⚠️ Faça login antes com `/login <matricula> <senha>`', { parse_mode: 'Markdown' });
   }
 
-  const waitMsg = await ctx.reply(`📄 Gerando boletim em tabela semântica de ${ano}/${periodo}...`);
+  const waitMsg = await ctx.reply('📄 Gerando boletim em PDF...');
 
   try {
-    const [perfil, disciplinas] = await Promise.all([
+    const [perfil, boletim] = await Promise.all([
       getPerfilAluno(ctx.chat.id),
-      carregarDadosBoletim(ctx.chat.id, ano, periodo)
+      obterBoletim(ctx.chat.id, texto)
     ]);
+    if (!boletim) {
+      return ctx.telegram.editMessageText(
+        ctx.chat.id,
+        waitMsg.message_id,
+        null,
+        '⚠️ Use: /boletim_pdf ou /boletim_pdf <ano> <periodo> (ex: /boletim_pdf 2026 1)'
+      );
+    }
+    const { ano, periodo, disciplinas } = boletim;
 
     if (disciplinas.length === 0) {
       return ctx.telegram.editMessageText(
