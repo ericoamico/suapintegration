@@ -139,7 +139,7 @@ async function periodoAtual(chatId) {
     }
   } catch (error) {
     if (error instanceof SessaoExpiradaError) throw error;
-    console.error('[ERRO PERIODOS]:', error.message);
+    registrarErro('ERRO PERIODOS', error);
   }
 
   const agora = new Date();
@@ -187,7 +187,43 @@ function mensagemDeErro(error, acao) {
   if (error instanceof SessaoExpiradaError) {
     return '⚠️ Sua sessão no SUAP expirou. Faça login novamente com /login <matricula> <senha>.';
   }
-  return `❌ Erro ao ${acao}. Tente novamente em alguns minutos.`;
+  return `❌ Erro ao ${acao}. Tente novamente em alguns minutos.\n\nDetalhe técnico: ${detalheDoErro(error)}`;
+}
+
+// Resumo curto do erro para o usuário e completo para o log
+function detalheDoErro(error) {
+  if (error.description) return `Telegram: ${error.description}`.slice(0, 300);
+  if (error.response && error.config) {
+    const url = error.config.url ? error.config.url.replace(SUAP_URL, '') : '';
+    const corpo = error.response.data && error.response.data.message ? ` — ${error.response.data.message}` : '';
+    return `SUAP respondeu ${error.response.status} em ${url}${corpo}`.slice(0, 300);
+  }
+  if (error.code) return `${error.code} ${error.message}`.slice(0, 300);
+  return String(error.message || error).slice(0, 300);
+}
+
+function registrarErro(rotulo, error) {
+  const extra = error.description
+    ? { telegram: error.description }
+    : error.response
+      ? { status: error.response.status, url: error.config && error.config.url, data: error.response.data }
+      : '';
+  console.error(`[${rotulo}]:`, error.message, extra ? JSON.stringify(extra).slice(0, 1000) : '');
+}
+
+// Divide textos longos em pedaços que cabem numa mensagem do Telegram (4096)
+function dividirMensagem(texto, limite = 3900) {
+  const partes = [];
+  let atual = '';
+  for (const bloco of texto.split('\n\n')) {
+    if (atual && (atual.length + bloco.length + 2) > limite) {
+      partes.push(atual);
+      atual = '';
+    }
+    atual += (atual ? '\n\n' : '') + bloco;
+  }
+  if (atual) partes.push(atual);
+  return partes;
 }
 
 // Dados do Aluno Logado
@@ -494,8 +530,8 @@ bot.command('login', async (ctx) => {
       ctx.chat.id,
       waitMsg.message_id,
       null,
-      `✅ *Bem-vindo(a), ${escaparMarkdown(perfil.nome)}!*\nSua conta do SUAP foi conectada com sucesso.\n\nUse \`/boletim\` para ver notas ou \`/boletim_pdf\` para gerar o PDF.`,
-      { parse_mode: 'Markdown' }
+      `✅ <b>Bem-vindo(a), ${escaparHtml(perfil.nome)}!</b>\nSua conta do SUAP foi conectada com sucesso.\n\nUse /boletim para ver notas ou /boletim_pdf para gerar o PDF.`,
+      { parse_mode: 'HTML' }
     );
   } catch (error) {
     const status = error.response ? error.response.status : null;
@@ -539,42 +575,53 @@ bot.command('boletim', async (ctx) => {
       );
     }
 
+    // HTML em vez de Markdown: nomes com _ * [ ` não quebram a mensagem
+    const h = escaparHtml;
     let totalFaltas = 0;
-    let resposta = `📊 *Boletim SUAP — ${ano}/${periodo}*\n`;
-    resposta += `👤 *Aluno(a):* ${escaparMarkdown(perfil.nome)}\n`;
-    resposta += `🆔 *Matrícula:* \`${perfil.matricula}\`\n\n`;
+    let resposta = `📊 <b>Boletim SUAP — ${ano}/${periodo}</b>\n`;
+    resposta += `👤 <b>Aluno(a):</b> ${h(perfil.nome)}\n`;
+    resposta += `🆔 <b>Matrícula:</b> <code>${h(perfil.matricula)}</code>`;
 
     disciplinas.forEach((mat) => {
       totalFaltas += mat.faltas;
-      resposta += `📚 *${escaparMarkdown(mat.nome)}*\n`;
-      resposta += `• *Situação:* \`${mat.situacao}\` | *Faltas:* \`${mat.faltas}\``;
-      resposta += ` | *Frequência:* \`${formatarPercentual(mat.frequencia)}\`\n`;
+      let bloco = `📚 <b>${h(mat.nome)}</b>\n`;
+      bloco += `• <b>Situação:</b> <code>${h(mat.situacao)}</code> | <b>Faltas:</b> <code>${mat.faltas}</code>`;
+      bloco += ` | <b>Frequência:</b> <code>${h(formatarPercentual(mat.frequencia))}</code>\n`;
 
-      const notas = mat.notas.map((n) => `*N${n.etapa}:* \`${formatarNota(n.nota)}\``);
+      const notas = mat.notas.map((n) => `<b>N${n.etapa}:</b> <code>${h(formatarNota(n.nota))}</code>`);
       if (mat.notaFinal !== null && mat.notaFinal !== undefined) {
-        notas.push(`*Av. Final:* \`${formatarNota(mat.notaFinal)}\``);
+        notas.push(`<b>Av. Final:</b> <code>${h(formatarNota(mat.notaFinal))}</code>`);
       }
-      notas.push(`*Média:* \`${formatarNota(mat.media)}\``);
-      resposta += `• ${notas.join(' | ')}\n\n`;
+      notas.push(`<b>Média:</b> <code>${h(formatarNota(mat.media))}</code>`);
+      bloco += `• ${notas.join(' | ')}`;
+      resposta += `\n\n${bloco}`;
     });
 
-    resposta += `📈 *Total de Faltas no Semestre:* \`${totalFaltas} faltas\`\n`;
+    resposta += `\n\n📈 <b>Total de Faltas no Semestre:</b> <code>${totalFaltas} faltas</code>`;
 
-    await ctx.telegram.editMessageText(ctx.chat.id, waitMsg.message_id, null, resposta, {
-      parse_mode: 'Markdown',
-      ...Markup.inlineKeyboard([
-        [Markup.button.callback(`📄 Baixar PDF (${ano}/${periodo})`, `pdf_${ano}_${periodo}`)]
-      ])
-    });
+    const partes = dividirMensagem(resposta);
+    const botaoPdf = Markup.inlineKeyboard([
+      [Markup.button.callback(`📄 Baixar PDF (${ano}/${periodo})`, `pdf_${ano}_${periodo}`)]
+    ]);
+
+    for (let i = 0; i < partes.length; i++) {
+      const ultima = i === partes.length - 1;
+      const opcoes = { parse_mode: 'HTML', ...(ultima ? botaoPdf : {}) };
+      if (i === 0) {
+        await ctx.telegram.editMessageText(ctx.chat.id, waitMsg.message_id, null, partes[i], opcoes);
+      } else {
+        await ctx.reply(partes[i], opcoes);
+      }
+    }
 
   } catch (error) {
-    console.error('[ERRO BOLETIM]:', error.message);
+    registrarErro('ERRO BOLETIM', error);
     ctx.telegram.editMessageText(
       ctx.chat.id,
       waitMsg.message_id,
       null,
       mensagemDeErro(error, 'consultar o boletim')
-    );
+    ).catch(() => ctx.reply(mensagemDeErro(error, 'consultar o boletim')));
   }
 });
 
@@ -600,7 +647,7 @@ bot.command('boletim_pdf', async (ctx) => {
     }
     return enviarBoletimPdf(ctx, periodoEscolhido.ano, periodoEscolhido.periodo);
   } catch (error) {
-    console.error('[ERRO PDF]:', error.message);
+    registrarErro('ERRO PDF', error);
     return ctx.reply(mensagemDeErro(error, 'gerar o PDF'));
   }
 });
@@ -654,15 +701,15 @@ async function enviarBoletimPdf(ctx, ano, periodo) {
         filename: filename
       },
       {
-        caption: `📄 *Boletim Acadêmico — ${ano}/${periodo}*\nAluno(a): *${escaparMarkdown(perfil.nome)}*`,
-        parse_mode: 'Markdown'
+        caption: `📄 <b>Boletim Acadêmico — ${ano}/${periodo}</b>\nAluno(a): <b>${escaparHtml(perfil.nome)}</b>`,
+        parse_mode: 'HTML'
       }
     );
 
     await ctx.deleteMessage(waitMsg.message_id);
 
   } catch (error) {
-    console.error('[ERRO PDF]:', error);
+    registrarErro('ERRO PDF', error);
     ctx.telegram.editMessageText(
       ctx.chat.id,
       waitMsg.message_id,
@@ -722,7 +769,7 @@ bot.command('sincronizar', async (ctx) => {
       { parse_mode: 'Markdown' }
     );
   } catch (error) {
-    console.error('[ERRO SINCRONIZAR]:', error.message);
+    registrarErro('ERRO SINCRONIZAR', error);
     ctx.telegram.editMessageText(ctx.chat.id, waitMsg.message_id, null, mensagemDeErro(error, 'sincronizar com o SUAP'));
   }
 });
