@@ -315,7 +315,7 @@ async function carregarDadosDiarios(chatId, ano, periodo) {
   for (const semestre of [`${ano}.${periodo}`, `${ano}_${periodo}`, `${ano}${periodo}`]) {
     try {
       const diarios = await suapGetTodos(chatId, `/api/ensino/diarios/${semestre}/`);
-      if (diarios.length > 0) return diarios.map(converterDiario);
+      if (diarios.length > 0) return completarFaltas(chatId, diarios.map(converterDiario));
     } catch (error) {
       if (error instanceof SessaoExpiradaError) throw error;
       if (!error.response || error.response.status !== 404) ultimoErro = error;
@@ -338,6 +338,7 @@ function converterDiario(diario) {
   if (typeof frequencia === 'number' && frequencia > 0 && frequencia <= 1) frequencia *= 100;
 
   return {
+    idDiario: diario.id,
     nome: d.descricao || d.sigla || 'Disciplina',
     situacao: (d.situacao && (d.situacao.rotulo || d.situacao.status)) || '—',
     faltas: Number(d.qtd_faltas) || 0,
@@ -345,6 +346,56 @@ function converterDiario(diario) {
     notas,
     media: mediaFinal
   };
+}
+
+// O SUAP do IFSul manda qtd_faltas = 0 nos diários. Quando vier 0, soma as
+// faltas aula por aula (/api/ensino/diarios/{id}/aulas/ ou, se falhar, a turma
+// virtual) e recalcula a frequência a partir do total de aulas dadas.
+async function completarFaltas(chatId, disciplinas) {
+  await Promise.all(disciplinas.map(async (disc) => {
+    if (disc.faltas > 0 || !disc.idDiario) return;
+    const contagem = await contarFaltasPorAula(chatId, disc.idDiario);
+    if (!contagem) {
+      // Sem como contar: 0 falta e 0% são só os valores padrão, não dados reais
+      disc.faltas = null;
+      if (disc.frequencia === 0) disc.frequencia = null;
+      return;
+    }
+    disc.faltas = contagem.faltas;
+    if (contagem.totalAulas > 0) {
+      disc.frequencia = ((contagem.totalAulas - contagem.faltas) / contagem.totalAulas) * 100;
+    } else if (disc.frequencia === 0) {
+      disc.frequencia = null;
+    }
+  }));
+  return disciplinas;
+}
+
+async function contarFaltasPorAula(chatId, idDiario) {
+  const somar = (aulas) => aulas.reduce(
+    (acc, aula) => ({
+      faltas: acc.faltas + (Number(aula.faltas) || 0),
+      totalAulas: acc.totalAulas + (Number(aula.qtd_aulas ?? aula.quantidade) || 0)
+    }),
+    { faltas: 0, totalAulas: 0 }
+  );
+
+  try {
+    const aulas = await suapGetTodos(chatId, `/api/ensino/diarios/${idDiario}/aulas/`);
+    if (aulas.length > 0) return somar(aulas);
+  } catch (error) {
+    if (error instanceof SessaoExpiradaError) throw error;
+    registrarErro(`ERRO AULAS DIARIO ${idDiario}`, error);
+  }
+
+  try {
+    const turma = await suapGet(chatId, `/api/ensino/minha-turma-virtual/${idDiario}/`);
+    if (turma && Array.isArray(turma.aulas) && turma.aulas.length > 0) return somar(turma.aulas);
+  } catch (error) {
+    if (error instanceof SessaoExpiradaError) throw error;
+    registrarErro(`ERRO TURMA VIRTUAL ${idDiario}`, error);
+  }
+  return null;
 }
 
 function classeSituacao(situacao) {
@@ -376,7 +427,7 @@ async function gerarPdfTabelaSemantica({ aluno, matricula, campus, ano, periodo,
         <th scope="row">${escaparHtml(d.nome)}</th>
         ${celulasEtapas}
         <td>${formatarNota(d.media)}</td>
-        <td>${d.faltas}</td>
+        <td>${d.faltas ?? '—'}</td>
         <td>${formatarPercentual(d.frequencia)}</td>
         <td class="${classeSituacao(d.situacao)}">${escaparHtml(d.situacao)}</td>
       </tr>
@@ -654,9 +705,9 @@ bot.command('boletim', async (ctx) => {
     resposta += `🆔 <b>Matrícula:</b> <code>${h(perfil.matricula)}</code>`;
 
     disciplinas.forEach((mat) => {
-      totalFaltas += mat.faltas;
+      totalFaltas += mat.faltas || 0;
       let bloco = `📚 <b>${h(mat.nome)}</b>\n`;
-      bloco += `• <b>Situação:</b> <code>${h(mat.situacao)}</code> | <b>Faltas:</b> <code>${mat.faltas}</code>`;
+      bloco += `• <b>Situação:</b> <code>${h(mat.situacao)}</code> | <b>Faltas:</b> <code>${mat.faltas ?? '—'}</code>`;
       bloco += ` | <b>Frequência:</b> <code>${h(formatarPercentual(mat.frequencia))}</code>\n`;
 
       const notas = mat.notas.map((n) => `<b>${h(n.rotulo)}:</b> <code>${h(formatarNota(n.nota))}</code>`);
@@ -745,7 +796,7 @@ async function enviarBoletimPdf(ctx, texto) {
       );
     }
 
-    const totalFaltas = disciplinas.reduce((acc, d) => acc + d.faltas, 0);
+    const totalFaltas = disciplinas.reduce((acc, d) => acc + (d.faltas || 0), 0);
 
     const pdfBuffer = await gerarPdfTabelaSemantica({
       aluno: perfil.nome,
